@@ -54,6 +54,7 @@ MAX_ROWS_TO_PROCESS = None
 MAYA_TIMELINE_START = 1001
 MAYA_TIMELINE_END = 1100
 TEXT_ENCODINGS = ("utf-8-sig", "utf-8", "cp1252", "latin-1")
+CREATE_CAMERA_SEQUENCER_SHOTS = True
 
 
 # ---------------------------------------------------------
@@ -249,6 +250,22 @@ def _make_maya_camera_name(shot_name):
     return _sanitize_maya_name("%s_CAM" % str(shot_name).strip())
 
 
+def _make_maya_shot_name(shot_name):
+    return _sanitize_maya_name("%s_SHOT" % str(shot_name).strip())
+
+
+def _parse_optional_int(value):
+    if value is None:
+        return None
+    text = str(value).strip()
+    if not text:
+        return None
+    try:
+        return int(round(float(text)))
+    except Exception:
+        return None
+
+
 def _resolve_import_csv_row(raw_row, line_number):
     row = _build_normalized_row(raw_row)
 
@@ -289,6 +306,24 @@ def _resolve_import_csv_row(raw_row, line_number):
     src_out = _first_present(row, ["Src Out", "end timecode", "end_timecode", "src_out"])
     dst_in = _first_present(row, ["Dst In", "dst_in"])
     dst_out = _first_present(row, ["Dst Out", "dst_out"])
+    timeline_length = _parse_optional_int(_first_present(
+        row,
+        [
+            "Timeline shot length (in frames)",
+            "Timeline Shot Length (in Frames)",
+            "Timeline shot length",
+            "timeline_shot_length_frames",
+            "timeline_shot_length",
+            "timeline_length",
+            "shot_length",
+        ]
+    ))
+
+    if timeline_length is None:
+        dst_in_int = _parse_optional_int(dst_in)
+        dst_out_int = _parse_optional_int(dst_out)
+        if dst_in_int is not None and dst_out_int is not None and dst_out_int >= dst_in_int:
+            timeline_length = (dst_out_int - dst_in_int) + 1
 
     if not src_in:
         raise RuntimeError("CSV row %d is missing 'Src In' / start timecode." % line_number)
@@ -314,6 +349,7 @@ def _resolve_import_csv_row(raw_row, line_number):
         "src_out": str(src_out).strip(),
         "dst_in": str(dst_in).strip(),
         "dst_out": str(dst_out).strip(),
+        "timeline_length": timeline_length,
     }
 
 
@@ -636,56 +672,154 @@ def _fbx_ktime_to_frame_number(ktime, fbx_fps):
     return float(ktime) / ticks_per_frame
 
 
-def _determine_csv_to_fbx_sample_offset(csv_rows, fbx_tx_values):
-    csv_tx = [r["tx"] for r in csv_rows]
-    n_csv = len(csv_tx)
-    n_fbx = len(fbx_tx_values)
+def _score_curve_offset(csv_values, fbx_values, offset, focus_index, local_radius=60, broad_radius=240):
+    def _window_stats(radius):
+        start = max(0, int(focus_index) - int(radius))
+        end = min(len(csv_values) - 1, int(focus_index) + int(radius))
 
-    if n_fbx < n_csv:
-        raise RuntimeError("FBX appears to have fewer tx samples than the dense CSV.")
-
-    max_offset = min(20, max(0, n_fbx - n_csv))
-    candidates = []
-    compare_count = min(50, n_csv)
-
-    for offset in range(max_offset + 1):
+        count = 0
         total = 0.0
         worst = 0.0
 
-        for i in range(compare_count):
-            diff = abs(fbx_tx_values[i + offset] - csv_tx[i])
-            total += diff
-            if diff > worst:
-                worst = diff
+        for csv_index in range(start, end + 1):
+            fbx_index = csv_index + offset
+            if 0 <= fbx_index < len(fbx_values):
+                diff = abs(float(fbx_values[fbx_index]) - float(csv_values[csv_index]))
+                count += 1
+                total += diff
+                if diff > worst:
+                    worst = diff
 
-        avg = total / float(compare_count)
-        candidates.append((offset, avg, worst))
+        avg = (total / float(count)) if count else float("inf")
+        return {
+            "count": count,
+            "avg": avg,
+            "worst": worst,
+            "start": start,
+            "end": end,
+        }
 
-    candidates.sort(key=lambda item: (item[1], item[2]))
-    best_offset, best_avg, best_worst = candidates[0]
+    local_stats = _window_stats(local_radius)
+    broad_stats = _window_stats(broad_radius)
 
-    tolerance = 1e-4
-    full_compare_count = min(200, n_csv)
-    mismatches = []
+    min_overlap = max(4, min(12, local_radius * 2 + 1, len(csv_values)))
 
-    for i in range(full_compare_count):
-        diff = abs(fbx_tx_values[i + best_offset] - csv_tx[i])
-        if diff > tolerance:
-            mismatches.append((i, diff))
-            if len(mismatches) >= 5:
-                break
+    return {
+        "offset": offset,
+        "local_count": local_stats["count"],
+        "local_avg": local_stats["avg"],
+        "local_worst": local_stats["worst"],
+        "broad_count": broad_stats["count"],
+        "broad_avg": broad_stats["avg"],
+        "broad_worst": broad_stats["worst"],
+        "min_overlap": min_overlap,
+    }
 
-    if mismatches:
+
+def _find_best_fbx_tx_curve_and_offset(csv_rows, keyvalue_arrays, keytime_arrays, matched_csv_index):
+    csv_tx = [row["tx"] for row in csv_rows]
+
+    if not csv_tx:
+        raise RuntimeError("Dense CSV contains no translation-X samples.")
+
+    candidates = []
+    curve_count = min(len(keyvalue_arrays), len(keytime_arrays))
+
+    for curve_index in range(curve_count):
+        curve_values = keyvalue_arrays[curve_index]
+        curve_times = keytime_arrays[curve_index]
+
+        if len(curve_values) != len(curve_times):
+            continue
+        if not curve_values:
+            continue
+
+        min_offset = -int(matched_csv_index)
+        max_offset = len(curve_values) - 1 - int(matched_csv_index)
+
+        if min_offset > max_offset:
+            continue
+
+        for offset in range(min_offset, max_offset + 1):
+            stats = _score_curve_offset(
+                csv_values=csv_tx,
+                fbx_values=curve_values,
+                offset=offset,
+                focus_index=matched_csv_index
+            )
+
+            if stats["local_count"] < stats["min_overlap"]:
+                continue
+
+            candidates.append({
+                "curve_index": curve_index,
+                "curve_values": curve_values,
+                "curve_times": curve_times,
+                "offset": offset,
+                "local_count": stats["local_count"],
+                "local_avg": stats["local_avg"],
+                "local_worst": stats["local_worst"],
+                "broad_count": stats["broad_count"],
+                "broad_avg": stats["broad_avg"],
+                "broad_worst": stats["broad_worst"],
+            })
+
+    if not candidates:
         raise RuntimeError(
-            "Could not confidently align dense CSV rows to FBX samples. "
-            "Best offset candidate was %d, but it failed validation." % best_offset
+            "Could not find any FBX curve/offset pairing with enough overlap to match the dense CSV around row %d."
+            % int(matched_csv_index)
         )
 
-    return best_offset, {
-        "avg_error": best_avg,
-        "worst_error": best_worst,
-        "compared_samples": full_compare_count,
+    candidates.sort(
+        key=lambda item: (
+            item["local_avg"],
+            item["local_worst"],
+            -item["local_count"],
+            item["broad_avg"],
+            item["broad_worst"],
+            -item["broad_count"],
+            item["curve_index"],
+            abs(item["offset"]),
+        )
+    )
+
+    best = candidates[0]
+    second = candidates[1] if len(candidates) > 1 else None
+
+    confidence = "high"
+    if second is not None:
+        if best["local_avg"] > 1e-4:
+            confidence = "medium"
+        if second["local_avg"] <= 0:
+            confidence = "low"
+        elif (best["local_avg"] / max(second["local_avg"], 1e-12)) > 0.8:
+            confidence = "medium"
+        if best["local_avg"] > 1e-2:
+            confidence = "low"
+
+    return {
+        "curve_index": best["curve_index"],
+        "curve_values": best["curve_values"],
+        "curve_times": best["curve_times"],
+        "offset": best["offset"],
+        "confidence": confidence,
+        "local_count": best["local_count"],
+        "local_avg": best["local_avg"],
+        "local_worst": best["local_worst"],
+        "broad_count": best["broad_count"],
+        "broad_avg": best["broad_avg"],
+        "broad_worst": best["broad_worst"],
+        "competing_candidates": len(candidates),
+        "runner_up_curve_index": None if second is None else second["curve_index"],
+        "runner_up_offset": None if second is None else second["offset"],
+        "runner_up_local_avg": None if second is None else second["local_avg"],
     }
+
+
+def _find_nearest_value(values, target):
+    if not values:
+        raise RuntimeError("Cannot search an empty list for nearest value.")
+    return min(values, key=lambda value: abs(float(value) - float(target)))
 
 
 # ---------------------------------------------------------
@@ -876,6 +1010,70 @@ def _shift_anim_curves(anim_curves, delta):
         cmds.keyframe(curve, edit=True, relative=True, timeChange=delta)
 
 
+def _create_camera_sequencer_shot(camera_transform, camera_shape, shot_row, row_index):
+    timeline_length = shot_row.get("timeline_length")
+    if not CREATE_CAMERA_SEQUENCER_SHOTS:
+        return None
+    if not timeline_length or timeline_length <= 0:
+        _log(
+            "Skipping Shot creation for %s because no valid timeline length was found in the CSV."
+            % shot_row["shot_name"],
+            warning=True
+        )
+        return None
+
+    shot_start = MAYA_TIMELINE_START
+    shot_end = MAYA_TIMELINE_START + int(timeline_length) - 1
+    track_number = int(row_index) + 1
+    shot_node_name = _make_maya_shot_name(shot_row["shot_name"])
+
+    attempts = [
+        dict(name=shot_node_name, currentCamera=camera_transform, startTime=shot_start, endTime=shot_end,
+             sequenceStartTime=shot_start, sequenceEndTime=shot_end, track=track_number),
+        dict(currentCamera=camera_transform, startTime=shot_start, endTime=shot_end,
+             sequenceStartTime=shot_start, sequenceEndTime=shot_end, track=track_number),
+        dict(name=shot_node_name, currentCamera=camera_shape, startTime=shot_start, endTime=shot_end,
+             sequenceStartTime=shot_start, sequenceEndTime=shot_end, track=track_number),
+        dict(currentCamera=camera_shape, startTime=shot_start, endTime=shot_end,
+             sequenceStartTime=shot_start, sequenceEndTime=shot_end, track=track_number),
+    ]
+
+    last_error = None
+    created = None
+    for kwargs in attempts:
+        try:
+            created = cmds.shot(**kwargs)
+            if created:
+                break
+        except Exception as exc:
+            last_error = exc
+
+    if not created:
+        raise RuntimeError(
+            "Failed to create Camera Sequencer Shot for %s. Last error: %s"
+            % (shot_row["shot_name"], last_error)
+        )
+
+    if created != shot_node_name:
+        try:
+            created = cmds.rename(created, shot_node_name)
+        except Exception:
+            pass
+
+    _log(
+        "Created Shot %s | camera=%s | track=%d | start=%d | end=%d | length=%d"
+        % (created, camera_transform, track_number, shot_start, shot_end, int(timeline_length))
+    )
+
+    return {
+        "shot_node": created,
+        "shot_start": shot_start,
+        "shot_end": shot_end,
+        "track": track_number,
+        "timeline_length": int(timeline_length),
+    }
+
+
 # ---------------------------------------------------------
 # Per-shot processing
 # ---------------------------------------------------------
@@ -942,18 +1140,17 @@ def _process_single_shot(root_folder, shot_row, row_index):
     if not keyvalue_arrays or not keytime_arrays:
         raise RuntimeError("FBX does not contain animation curves in the expected format.")
 
-    fbx_tx_values = keyvalue_arrays[0]
-    fbx_tx_times = keytime_arrays[0]
-
-    if len(fbx_tx_values) != len(fbx_tx_times):
-        raise RuntimeError(
-            "FBX parse error: first KeyValueFloat array and first KeyTime array have different lengths."
-        )
-
-    csv_to_fbx_offset, offset_info = _determine_csv_to_fbx_sample_offset(
-        dense_rows,
-        fbx_tx_values
+    curve_match = _find_best_fbx_tx_curve_and_offset(
+        csv_rows=dense_rows,
+        keyvalue_arrays=keyvalue_arrays,
+        keytime_arrays=keytime_arrays,
+        matched_csv_index=matched_csv_index
     )
+
+    fbx_tx_values = curve_match["curve_values"]
+    fbx_tx_times = curve_match["curve_times"]
+    chosen_curve_index = curve_match["curve_index"]
+    csv_to_fbx_offset = curve_match["offset"]
 
     matched_fbx_sample_index = matched_csv_index + csv_to_fbx_offset
     if matched_fbx_sample_index < 0 or matched_fbx_sample_index >= len(fbx_tx_times):
@@ -961,6 +1158,24 @@ def _process_single_shot(root_folder, shot_row, row_index):
 
     matched_fbx_ktime = fbx_tx_times[matched_fbx_sample_index]
     matched_fbx_frame_number = _fbx_ktime_to_frame_number(matched_fbx_ktime, fbx_fps)
+
+    _log(
+        "Selected FBX curve index %d for tx matching | offset=%d | confidence=%s | local overlap=%d | local avg error=%.8f"
+        % (
+            chosen_curve_index,
+            csv_to_fbx_offset,
+            curve_match["confidence"],
+            curve_match["local_count"],
+            curve_match["local_avg"]
+        )
+    )
+
+    if curve_match["confidence"] != "high":
+        _log(
+            "FBX tx match confidence for %s is %s. Using best-fit curve anyway."
+            % (shot_row["shot_name"], curve_match["confidence"]),
+            warning=True
+        )
 
     scene_delta_nodes, mel_commands = _import_fbx_via_mel(expected["fbx_path"])
 
@@ -990,12 +1205,14 @@ def _process_single_shot(root_folder, shot_row, row_index):
         raise RuntimeError("Imported translateX animation curve has no keys: %s" % tx_anim_curve)
 
     if matched_fbx_sample_index >= len(imported_key_times):
-        raise RuntimeError(
-            "Matched FBX sample index %d is outside the imported translateX key range (%d keys)."
-            % (matched_fbx_sample_index, len(imported_key_times))
+        _log(
+            "Imported translateX key count (%d) is shorter than the chosen FBX sample index (%d). Falling back to nearest imported key by frame/time."
+            % (len(imported_key_times), matched_fbx_sample_index),
+            warning=True
         )
-
-    imported_matched_key_time = imported_key_times[matched_fbx_sample_index]
+        imported_matched_key_time = _find_nearest_value(imported_key_times, matched_fbx_frame_number)
+    else:
+        imported_matched_key_time = imported_key_times[matched_fbx_sample_index]
     shift_delta = MAYA_TIMELINE_START - imported_matched_key_time
 
     anim_curves = _collect_imported_anim_curves(scene_delta_nodes)
@@ -1013,6 +1230,13 @@ def _process_single_shot(root_folder, shot_row, row_index):
         )
     )
 
+    shot_info = _create_camera_sequencer_shot(
+        camera_transform=camera_transform,
+        camera_shape=camera_shape,
+        shot_row=shot_row,
+        row_index=row_index,
+    )
+
     return {
         "status": "ok",
         "shot_name": shot_row["shot_name"],
@@ -1028,7 +1252,8 @@ def _process_single_shot(root_folder, shot_row, row_index):
         "matched_csv_row_index": matched_csv_index,
         "matched_csv_frame": start_frame_csv,
         "csv_to_fbx_offset": csv_to_fbx_offset,
-        "offset_info": offset_info,
+        "curve_match": curve_match,
+        "matched_fbx_curve_index": chosen_curve_index,
         "matched_fbx_sample_index": matched_fbx_sample_index,
         "matched_fbx_ktime": matched_fbx_ktime,
         "matched_fbx_frame_number": matched_fbx_frame_number,
@@ -1036,6 +1261,8 @@ def _process_single_shot(root_folder, shot_row, row_index):
         "applied_shift_delta": shift_delta,
         "src_in": shot_row["src_in"],
         "time_diff_seconds": time_diff,
+        "timeline_length": shot_row.get("timeline_length"),
+        "shot_info": shot_info,
     }
 
 
